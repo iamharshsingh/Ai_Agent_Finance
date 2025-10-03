@@ -1,7 +1,6 @@
 import os
 from dotenv import load_dotenv
 import requests
-from bs4 import BeautifulSoup
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.redis import RedisSaver
@@ -11,11 +10,12 @@ load_dotenv()
 # --- Environment ---
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 REDIS_URL = os.getenv("REDIS_URL")
+SERPER_API_KEY = os.getenv("SERPER_API_KEY")
 
 # --- Redis short-term memory ---
 memory = RedisSaver(REDIS_URL)
 
-# --- LLM Setup ---
+# --- LLM Setup (Gemini) ---
 llm = ChatGoogleGenerativeAI(
     model="gemini-2.5-flash",
     google_api_key=GOOGLE_API_KEY
@@ -31,24 +31,27 @@ class AgentState(dict):
 # --- Tools ---
 def web_search(query: str, max_results: int = 3):
     """
-    Dummy web search function.
-    Replace with Tavily/Serper/Brave API for production.
+    Web search using Serper.dev API (Google Search).
     """
-    urls = [
-        "https://www.moneycontrol.com/news/business/stocks/hdfc-bank-financial-results-12345.html",
-        "https://economictimes.indiatimes.com/markets/hdfc-bank-analysis"
-    ][:max_results]
+    url = "https://google.serper.dev/search"
+    headers = {"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"}
+    payload = {"q": query, "num": max_results}
 
-    results = []
-    for url in urls:
-        try:
-            r = requests.get(url, timeout=5)
-            soup = BeautifulSoup(r.text, "html.parser")
-            snippet = soup.text[:500]  # first 500 chars
-            results.append({"url": url, "snippet": snippet})
-        except Exception as e:
-            results.append({"url": url, "snippet": f"Error: {e}"})
-    return results
+    try:
+        response = requests.post(url, headers=headers, json=payload, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+
+        results = []
+        for item in data.get("organic", [])[:max_results]:
+            results.append({
+                "url": item.get("link"),
+                "snippet": item.get("snippet", "")[:500]
+            })
+
+        return results
+    except Exception as e:
+        return [{"url": "error", "snippet": f"Search error: {e}"}]
 
 # --- LangGraph Nodes ---
 def search_node(state: AgentState):
@@ -60,14 +63,16 @@ def draft_node(state: AgentState):
     """Generate draft report from sources"""
     context = "\n\n".join([s["snippet"] for s in state["sources"]])
     draft = llm.invoke(
-        f"Based on these sources, draft a financial analysis report:\n\n{context}"
+        f"You are a financial analyst. Based on these sources, "
+        f"write a structured financial research draft with insights, "
+        f"valuation, peer comparison, and recent 2-quarter performance.\n\n{context}"
     ).content
     state["draft"] = draft
     return state
 
 def report_node(state: AgentState):
     """Finalize report with citations"""
-    citations = "\n".join([f"- {s['url']}" for s in state["sources"]])
+    citations = "\n".join([f"- {s['url']}" for s in state["sources"] if s["url"] != "error"])
     final = f"## Report\n\n{state['draft']}\n\n### Sources\n{citations}"
     state["report"] = final
     return state
@@ -85,14 +90,16 @@ workflow.add_edge("report", END)
 # Compile graph with Redis memory
 graph = workflow.compile(checkpointer=memory)
 
-# --- Run Example with Redis Checkpoint ---
+#  --- Run Example with Redis Checkpoint ---
 if __name__ == "__main__":
     user_id = "user_123"
-    thread_id = "thread_hdfc_q2"
+    thread_id = "thread_finance"
 
-    inputs = {"question": "Is HDFC Bank undervalued vs peers in last 2 quarters?"}
+    # --- Take dynamic input from user ---
+    query = input("Enter your financial query: ")
 
-    # Corrected checkpointer configuration
+    inputs = {"question": query}
+
     checkpoint_config = {
         "configurable": {
             "thread_id": user_id,
@@ -101,8 +108,9 @@ if __name__ == "__main__":
         }
     }
 
-    # Invoke the graph with the corrected configuration
-    result = graph.invoke(inputs, checkpoint_config)
+    print("\n🔍 Running analysis... Please wait...\n")
+    result = graph.invoke(inputs, config=checkpoint_config)
 
     # Output the final report
+    print("\n===== FINAL REPORT =====\n")
     print(result["report"])
